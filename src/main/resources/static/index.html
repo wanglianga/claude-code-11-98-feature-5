@@ -80,6 +80,7 @@
     <button class="mini" onclick="quick('scheduler','scheduler123')">调度</button>
     <button class="mini" onclick="quick('operator','operator123')">机台</button>
     <button class="mini" onclick="quick('quality','quality123')">质量</button>
+    <button class="mini" onclick="quick('engineer','engineer123')">工艺员</button>
     <button class="mini" onclick="quick('admin','admin123')">管理员</button>
   </div>
 </header>
@@ -89,6 +90,7 @@
     <button data-tab="equip" class="active" onclick="showTab('equip')">🛠 设备模拟端</button>
     <button data-tab="sched" onclick="showTab('sched')">🧮 调度试排/确认</button>
     <button data-tab="qa" onclick="showTab('qa')">🔬 质量处置</button>
+    <button data-tab="r5" onclick="showTab('r5')">🧪 配方变更/设备确认(5)</button>
     <button data-tab="query" onclick="showTab('query')">📊 占用/履历/进度/待办</button>
   </div>
 
@@ -172,6 +174,48 @@
         <h2>质量单 / 处置 <button class="mini" onclick="loadHolds()">刷新 OPEN 质量单</button></h2>
         <div id="holds"></div>
       </div>
+    </div>
+  </section>
+
+  <!-- ================= Feature-5 配方变更/设备确认 ================= -->
+  <section id="tab-r5" class="hide">
+    <div class="card">
+      <h2>配方变更 · 成对工序绑定 · 撤回与设备确认
+        <button class="mini" onclick="r5LoadAll()">刷新</button>
+      </h2>
+      <p class="muted">边界：清洗+紧随漂洗必须同一批准组合（A=10+20，B=8+25）。清洗首步未开工前可成对改绑：
+        <b>工艺员选 B → 调度员确认撤回旧指令 → 旧指令撤回成功 → 重发 B 指令 → 机台接收确认</b>；
+        清洗一旦开工，配对永久锁定。撤回“结果未知/网络中断”时不签发替代指令，进人工核实。</p>
+      <div class="row">
+        <input id="r5-order" placeholder="订单号，如 MO-RC-L" style="width:220px" value="MO-RC-L"/>
+        <button class="primary mini" onclick="r5Overview()">加载订单总览</button>
+        <button class="mini" onclick="r5Cmp()">看 A/B 对比</button>
+        <span style="flex:1"></span>
+        <button class="success mini" onclick="r5Scenario({pairCount:2})">造新场景(2对未开工)</button>
+        <button class="warn mini" onclick="r5Scenario({pairCount:2,firstCleanState:'COMPLETED_A'})">造首步A已完成</button>
+      </div>
+      <pre class="out hide" id="r5-cmp" style="margin-top:10px"></pre>
+      <div id="r5-overview" style="margin-top:12px"></div>
+    </div>
+    <div class="grid">
+      <div class="card">
+        <h2>不可变组合 / 客户授权</h2>
+        <div id="r5-combos"></div>
+      </div>
+      <div class="card">
+        <h2>变更申请与并发评审</h2>
+        <div class="row" style="margin-bottom:8px">
+          <input id="r5-code" placeholder="新组合码 如 C" style="width:90px"/>
+          <input id="r5-clean" type="number" placeholder="清洗分" style="width:80px" value="9"/>
+          <input id="r5-rinse" type="number" placeholder="漂洗分" style="width:80px" value="22"/>
+          <button class="primary mini" onclick="r5CreateRfc()">提变更申请</button>
+        </div>
+        <div id="r5-changes" style="max-height:300px;overflow:auto"></div>
+      </div>
+    </div>
+    <div class="card">
+      <h2>待人工核实（撤回未知/网络中断） <button class="mini" onclick="r5LoadChecks()">刷新</button></h2>
+      <div id="r5-checks"></div>
     </div>
   </section>
 
@@ -261,10 +305,11 @@ function renderWho() {
 function showTab(t) {
   document.querySelectorAll('.tabs button').forEach(b =>
     b.classList.toggle('active', b.dataset.tab === t));
-  ['equip','sched','qa','query'].forEach(x => $('tab-' + x).classList.toggle('hide', x !== t));
+  ['equip','sched','qa','r5','query'].forEach(x => $('tab-' + x).classList.toggle('hide', x !== t));
   if (t === 'equip') loadRuns();
   if (t === 'sched') { loadFurnaceOptions(); loadSchedRuns(); }
   if (t === 'qa') loadHolds();
+  if (t === 'r5') r5LoadAll();
   if (t === 'query') loadDashboard();
 }
 
@@ -477,6 +522,181 @@ async function loadDashboard() {
       <div class="k"><b>${lc.READY||0}</b>READY 批次</div>
       <div class="k"><b>${lc.PAUSED_HELD||0}</b>暂停在炉</div>
       <div class="k"><b>${rc.RUNNING||0}</b>RUNNING 炉次</div>`;
+  } catch (e) {}
+}
+
+// --------------------------------------------------------------- Feature-5 配方变更
+const r5Order = () => $('r5-order').value.trim();
+
+async function r5LoadAll() {
+  r5Combos(); r5Changes(); r5LoadChecks();
+  if (r5Order()) r5Overview();
+}
+
+async function r5Scenario(extra) {
+  try {
+    const d = await api('POST', '/api/recipe-scenarios/clean-pairs', extra || {});
+    $('r5-order').value = d.orderNo;
+    toast('已造场景 ' + d.orderNo + '（' + d.pairCount + ' 对）');
+    r5Overview(); r5LoadChecks();
+  } catch (e) {}
+}
+
+async function r5Cmp() {
+  try {
+    const d = await api('GET', '/api/pair-comparison?orderNo=' + encodeURIComponent(r5Order()) + '&combo=B');
+    $('r5-cmp').classList.remove('hide');
+    $('r5-cmp').textContent = JSON.stringify({
+      continueA: d.continueCurrent.processingMinutes + ' 分钟 / 变更0指令',
+      applyB: d.applyTarget.processingMinutes + ' 分钟 / 变更' + d.applyTarget.commandChanges +
+              ' 指令 / 生效订单' + d.applyTarget.effectiveOrders,
+      deltaMinutes: d.applyTarget.deltaMinutes
+    }, null, 2);
+  } catch (e) {}
+}
+
+function r5Tag(s) { return `<span class="tag t-${s}">${s}</span>`; }
+
+async function r5Overview() {
+  const no = r5Order();
+  if (!no) return;
+  let d;
+  try { d = await api('GET', '/api/orders/' + encodeURIComponent(no) + '/recipe-overview'); }
+  catch (e) { return; }
+  const dlv = d.delivery ? `<span class="ok">已交付 ${d.delivery.deliveryNo}：${d.delivery.combosUsed} / ${d.delivery.processingMinutes} 分钟</span>` : '<span class="muted">尚未交付</span>';
+  let html = `<div class="kpi">
+     <div class="k"><b>${d.pairs.length}</b>成对工序</div>
+     <div class="k"><b>${d.startableInstructionNos.length}</b>当前可开工命令</div>
+     <div class="k"><b>${(d.openManualChecks||[]).length}</b>待人工核实</div></div>
+   <p style="margin:8px 0">订单状态 ${r5Tag(d.status)} ｜ 唯一命令不变量：<b class="${d.exactlyOneStartablePerOpenPairInvariant?'ok':'err'}">${d.exactlyOneStartablePerOpenPairInvariant?'成立':'被破坏'}</b> ｜ ${dlv}</p>`;
+  for (const p of d.pairs) {
+    const activeCov = (p.changeovers||[]).find(c => ['AWAIT_WITHDRAWAL','BLOCKED_UNKNOWN'].includes(c.status));
+    const insRows = p.instructions.map(i => {
+      let acts = '';
+      if (i.status === 'ISSUED') acts = `<button class="success mini" onclick="r5Receive('${i.instructionNo}')">机台接收</button>`;
+      if (i.status === 'RECEIVED_NOT_STARTED') acts = `
+          <button class="primary mini" onclick="r5Start('${i.instructionNo}')">开工</button>
+          <button class="mini" title="让模拟端在撤回时返回结果未知" onclick="r5Script('${i.instructionNo}','UNKNOWN_ON_WITHDRAW')">脚本:撤回未知</button>
+          <button class="mini" title="设备确认旧指令后网络中断" onclick="r5Script('${i.instructionNo}','DROP_ON_WITHDRAW')">脚本:断网</button>`;
+      if (i.status === 'STARTED') acts = `<button class="success mini" onclick="r5Complete('${i.instructionNo}')">完工</button>`;
+      if (activeCov && ['ISSUED','RECEIVED_NOT_STARTED'].includes(i.status))
+        acts += ` <button class="warn mini" onclick="r5Withdraw('${i.instructionNo}')">调度撤回本条</button>`;
+      return `<tr>
+        <td>${i.stepRole==='CLEAN'?'清洗':'漂洗'} seq${i.stepSeq}</td>
+        <td><b>${i.comboCode}</b> ${i.durationMinutes}m<div class="muted" title="${i.comboHash}">${(i.comboHash||'').slice(0,10)}…</div></td>
+        <td>${r5Tag(i.status)}${i.withdrawState!=='NONE'?'<br/><span class="err">撤回:'+i.withdrawState+'</span>':''}</td>
+        <td class="muted">${i.historyNo}</td>
+        <td class="pill-actions">${acts}</td></tr>`;
+    }).join('');
+    const pairActs = p.status === 'BOUND' && p.bindingMode === 'PAIR_BEFORE_START'
+      ? `<button class="primary mini" onclick="r5Select('${p.pairNo}','B')">工艺员成对选择 B（发起改绑）</button>` : '';
+    const covActs = activeCov
+      ? `<button class="warn mini" onclick="r5WithdrawAll('${activeCov.changeoverNo}')">调度员整单确认撤回 ${activeCov.changeoverNo}</button> <span class="muted">${activeCov.status} ${activeCov.oldWithdrawn}/${activeCov.oldTotal} 新指令设备确认:${activeCov.newEquipmentConfirmed}</span>`
+      : ((p.changeovers||[]).length ? `<span class="muted">最近改绑单：${p.changeovers[p.changeovers.length-1].changeoverNo} ${p.changeovers[p.changeovers.length-1].status}</span>` : '');
+    html += `<div class="prop"><h3>${p.pairNo} · 第${p.pairIndex}对 · ${r5Tag(p.status)}</h3>
+      <div class="muted">${p.bindingMode} ｜ 当前唯一可开工：<b class="ok">${p.startableInstructionNo||'无'}</b>
+      ${p.blockedReason? ' ｜ <span class="err">阻塞：'+p.blockedReason+'</span>':''}</div>
+      <table style="margin:6px 0"><tr><th>步骤</th><th>不可变组合</th><th>指令状态</th><th>工序履历</th><th>操作</th></tr>${insRows}</table>
+      <div class="pill-actions">${pairActs}${covActs}</div></div>`;
+  }
+  $('r5-overview').innerHTML = html;
+}
+
+async function r5Select(pairNo, combo) {
+  try { await api('POST', `/api/pairs/${pairNo}/select-combo`, {comboCode: combo});
+    toast('已发起改绑：等待调度确认撤回旧指令'); r5Overview(); } catch (e) {}
+}
+async function r5WithdrawAll(covNo) {
+  try { const rs = await api('POST', `/api/changeovers/${covNo}/withdraw-all`, {});
+    const bad = rs.filter(r => r.errorCode);
+    toast(bad.length ? ('部分撤回被拒：' + bad.map(b=>b.errorCode).join(',')) : '旧指令均撤回成功，B 指令已重发待机台接收');
+    r5Overview(); r5LoadChecks();
+  } catch (e) {}
+}
+async function r5Withdraw(cmd) {
+  try { const r = await api('POST', `/api/instructions/${cmd}/withdraw`, {});
+    toast(r.withdrawUnknown ? '撤回结果未知：已生成人工核实项，替代指令保持 HELD' : '撤回成功，新指令已签发');
+    r5Overview(); r5LoadChecks();
+  } catch (e) { r5Overview(); }
+}
+async function r5Receive(cmd) {
+  try { const r = await api('POST', `/api/instructions/${cmd}/receive`, {});
+    toast(r.duplicate ? '接收确认重传 duplicate=true' : '机台已接收，未开工'); r5Overview();
+  } catch (e) {}
+}
+function r5Rcpt(p) { return 'UI-' + p + '-' + Date.now(); }
+async function r5Start(cmd) {
+  try { await api('POST', `/api/instructions/${cmd}/start`, {receiptNo: r5Rcpt('S')});
+    toast('已开工；若是清洗首步，配对组合已锁定'); r5Overview();
+  } catch (e) {}
+}
+async function r5Complete(cmd) {
+  try { await api('POST', `/api/instructions/${cmd}/complete`, {receiptNo: r5Rcpt('C')});
+    toast('已完工'); r5Overview();
+  } catch (e) {}
+}
+async function r5Script(cmd, s) {
+  try { await api('POST', `/api/sim/instructions/${cmd}/script`, {withdrawScript: s});
+    toast('模拟端脚本已设为 ' + s + '，再点“调度撤回本条/整单撤回”'); r5Overview();
+  } catch (e) {}
+}
+
+async function r5Combos() {
+  try {
+    const cs = await api('GET', '/api/process-combos');
+    $('r5-combos').innerHTML = '<table><tr><th>码</th><th>清洗</th><th>漂洗</th><th>状态</th><th>客户授权</th><th></th></tr>' +
+      cs.map(c => `<tr><td><b>${c.comboCode}</b><div class="muted">${c.comboNo}</div></td>
+        <td>${c.cleanMinutes}</td><td>${c.rinseMinutes}</td>
+        <td>${r5Tag(c.reviewStatus)}</td>
+        <td>${c.selectable ? '<span class="ok">可选</span>' : '<span class="err">不可选</span>'}</td>
+        <td>${c.reviewStatus==='APPROVED' ? `<button class="warn mini" onclick="r5Suspend('${c.comboCode}')">暂停</button>` : ''}</td></tr>`).join('') + '</table>';
+  } catch (e) {}
+}
+async function r5Suspend(code) {
+  const reason = prompt('暂停原因', '工艺复核暂停');
+  if (reason === null) return;
+  try { await api('POST', `/api/process-combos/${code}/suspend`, {reason}); toast('已暂停 ' + code); r5Combos(); r5Overview(); } catch (e) {}
+}
+async function r5CreateRfc() {
+  const body = { comboCode: $('r5-code').value.trim(), cleanMinutes: +$('r5-clean').value,
+    rinseMinutes: +$('r5-rinse').value, title: 'UI 变更 ' + $('r5-code').value };
+  try { await api('POST', '/api/recipe-changes', body); toast('变更申请已提交'); r5Changes(); } catch (e) {}
+}
+async function r5Changes() {
+  try {
+    const rs = await api('GET', '/api/recipe-changes?status=SUBMITTED');
+    $('r5-changes').innerHTML = rs.length ? '<table><tr><th>变更号</th><th>组合</th><th>分钟</th><th>操作</th></tr>' +
+      rs.map(r => `<tr><td>${r.changeNo}</td><td>${r.proposedComboCode||''}</td>
+        <td>${r.proposedCleanMinutes}+${r.proposedRinseMinutes}</td>
+        <td><button class="success mini" onclick="r5Approve('${r.changeNo}')">批准并发布</button></td></tr>`).join('') + '</table>'
+      : '<p class="muted">没有 SUBMITTED 变更单</p>';
+  } catch (e) {}
+}
+async function r5Approve(no) {
+  try {
+    const h = await api('GET', '/api/recipe-scopes/SCOPE-CLEAN-5/head');
+    await api('POST', `/api/recipe-changes/${no}/approve`,
+      {publishHead: true, baseHeadVersion: h.headVersion, comment: 'UI 批准发布'});
+    toast('已批准并发布（乐观锁版本 ' + h.headVersion + '）'); r5Changes(); r5Combos();
+  } catch (e) {}
+}
+async function r5LoadChecks() {
+  try {
+    const ms = await api('GET', '/api/manual-checks?status=OPEN');
+    $('r5-checks').innerHTML = ms.length ? '<table><tr><th>核实号</th><th>订单/指令</th><th>结论操作</th></tr>' +
+      ms.map(m => `<tr><td>${m.checkNo}<div class="muted">${m.title}</div></td>
+        <td class="muted">${m.orderNo||''}<br/>${m.instructionNo||''}</td>
+        <td class="pill-actions">
+          <button class="success mini" onclick="r5Resolve('${m.checkNo}','OLD_WITHDRAWN')">核实:旧令已撤→签发B</button>
+          <button class="mini" onclick="r5Resolve('${m.checkNo}','OLD_STILL_ACTIVE')">核实:旧令仍有效</button>
+          <button class="warn mini" onclick="r5Resolve('${m.checkNo}','OLD_STARTED')">核实:旧令已开工→锁A</button>
+        </td></tr>`).join('') + '</table>'
+      : '<p class="muted">没有 OPEN 人工核实项</p>';
+  } catch (e) {}
+}
+async function r5Resolve(no, outcome) {
+  try { await api('POST', `/api/manual-checks/${no}/resolve`, {outcome, note: 'UI 人工核实'});
+    toast('核实结论已提交：' + outcome); r5LoadChecks(); r5Overview();
   } catch (e) {}
 }
 

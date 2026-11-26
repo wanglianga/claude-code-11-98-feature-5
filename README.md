@@ -1,9 +1,15 @@
 # 晶圆批次派工与开炉执行服务（fab-dispatch）
 
-面向生产调度员、机台操作端、质量人员的派工 / 合炉 / 开炉执行后端。覆盖
+面向生产调度员、机台操作端、质量人员与工艺员的派工 / 合炉 / 开炉执行后端。覆盖
 **试排 → 确认 → 设备领取 → 开工回执 → 完工回执推进路由** 的完整办理边界，
 并处理维护窗、质量冻结 / 炉内暂停 / 处置、人工改排、并发争抢、回执重传、
 跨日等候窗口与异常待办。
+
+**Feature-5 新增**：配方变更申请 → 两位工艺员评审 / 并发发布 → 暂停 →
+客户授权 / 撤回 → 订单适用范围与受影响订单分析 → “清洗 + 紧随漂洗”不可变组合的
+成对工序绑定 → 调度员确认撤回旧指令 → 指令重发与机台接收 / 开工确认 →
+撤回结果未知 / 网络中断时的安全冻结与人工核实 → 唯一可开工命令与订单交付记录。
+专用零三方依赖脚本 `e2e-verify-feature5.py`（73 个断言）覆盖本题全部演示情节。
 
 技术栈：**Java 21 字节码 / JDK 25 实测运行、Spring Boot 3.5、Spring JDBC、PostgreSQL 14+（开发实测 18.1）、springdoc-openapi 2.8**。
 纯后端 API + 一个零构建的设备模拟单页；OpenAPI 3 文档与 Swagger UI 齐备。
@@ -72,6 +78,8 @@ PGPASSWORD=ccdev /opt/postgresql-18/bin/psql -h 127.0.0.1 -U ccdev -d ccdev \
 | 调度员乙（争抢同一炉时段用） | `scheduler2` | `scheduler123` | 同上 |
 | 机台操作端 | `operator` | `operator123` | 领取、开工 / 完工回执、维护状态 |
 | 质量人员 | `quality` | `quality123` | 冻结、炉内暂停、处置、待办处理 |
+| 工艺员甲 | `engineer` | `engineer123` | 配方变更申请 / 评审放行 / 暂停、成对选择组合、查看受影响订单、人工核实 |
+| 工艺员乙（并发批准用） | `engineer2` | `engineer123` | 同上 |
 | 管理员 | `admin` | `admin123` | 全部接口 + 建炉管等主数据 |
 
 登录：
@@ -85,7 +93,7 @@ echo "$TOKEN"
 ```
 
 之后请求带 `-H "Authorization: Bearer $TOKEN"`。为方便脚本 / curl，
-也支持 `-H "X-Actor-No: ACT-SCHED"` 联调头；无任何登录态访问 `/api/**` 返回 401，
+也支持 `-H "X-Actor-No: ACT-SCHED"`（工艺员用 `ACT-ENG`）联调头；无任何登录态访问 `/api/**` 返回 401，
 角色不符返回 403。
 
 ---
@@ -211,7 +219,102 @@ A 仍在 09:00 单独开，B′ 排在 09:20 第二炉。端到端脚本含该�
 
 ---
 
-## 6. 主要接口速览
+## 6. 配方变更、成对绑定与设备接收确认（Feature-5）
+
+### 6.1 本题选择的绑定方式与明确边界
+
+系统同时记录两种订单绑定策略，但**可改绑的执行机制只实现并验证“成对工序、首步未开工前的延迟绑定”**，边界如下：
+
+| 策略 | 绑定边界 | 发布 B 后对在制订单的影响 |
+| --- | --- | --- |
+| `WHOLE_RECIPE_AT_RELEASE` 投产时绑定整条已批准配方 | 订单投产即冻结，订单生命周期内不变 | 执行计划稳定，但新工艺延后到下一订单覆盖；影响分析中列入 `notEligibleOrStableOrders` |
+| `PAIR_BEFORE_START` **本题选定的可改绑方式** | 每个“清洗 + 紧随漂洗”对，在**清洗首步未 STARTED 之前**可改绑当前“已评审放行 + 客户有效授权 + 未暂停”的组合 | 较早用上 B；但已排旧指令必须 **调度确认撤回 → 设备结果成功 → 重发 → 机台重新接收确认** |
+
+硬边界（服务端 + 数据库双重保证）：
+
+1. 清洗与紧随漂洗必须使用**同一个不可变组合**。组合 `A=清洗10+漂洗20=30 分钟`、`B=清洗8+漂洗25=33 分钟`，均已通过工艺评审并预置全球客户授权。组合时长与 SHA-256 指纹一经批准不可修改，变更只能新建变更单 / 新组合码。
+2. 清洗指令一旦机台 `STARTED`，`rc_pair` 立即写入 `locked_combo_no/locked_at`，该对永久锁定：再选组合 `409 PAIR_LOCKED_AFTER_FIRST_STEP`、撤回已开工指令 `409 COMMAND_ALREADY_STARTED`。因此“第一步 A 已完成”的批次，漂洗只能是 **A 的 20 分钟**。
+3. 撤回未确认成功前，新组合的两张指令只能是 `HELD`（不签发）。部分唯一索引 `uq_rc_live_instruction ON rc_instruction(pair_no,step_role) WHERE status IN ('ISSUED','RECEIVED_NOT_STARTED','STARTED')` 在存储层保证同一步骤不会有两张可同时执行的在役指令。
+4. 撤回返回 `RESULT_UNKNOWN`（含模拟的网络中断 `NETWORK_DROP`）时：旧指令保留、**替代指令继续 HELD、绝不另发**，生成 `rc_manual_check` 与 `RECIPE_WITHDRAW_UNKNOWN` 待办；该对 `startableInstructionNo=null`、`blockedReason=WITHDRAW_OUTCOME_UNKNOWN:*`，直到人工核实。
+5. **数据库改版本号不算设备变更完成**：改绑单 `newEquipmentConfirmed` 只有在全部新指令经机台 `/receive` 成为 `RECEIVED_NOT_STARTED` 后才为 `true`；指令状态以设备接收 / 开工 / 完工回执为准。
+
+### 6.2 三个角色的调用流程（Swagger “10/11” 分组或控制台“🧪 配方变更/设备确认(5)”页签）
+
+```bash
+TOK_ENG=$(login engineer engineer123)   # 工艺员 林工艺
+TOK_SCH=$(login scheduler scheduler123) # 调度员 赵排程
+TOK_OP=$(login operator operator123)    # 机台
+```
+
+1. **工艺员查看受影响订单**
+   `GET /api/recipe-changes/impact?combo=B`
+   → `eligiblePairOrders`（PAIR 策略、未开工对、需变更指令数、当前/预计分钟）与
+   `notEligibleOrStableOrders`（整条绑定稳定单、已锁定对）。
+2. **工艺员成对放行选择 B**
+   `POST /api/pairs/{pairNo}/select-combo {"comboCode":"B"}`
+   或批量 `POST /api/recipe-changes/apply {"comboCode":"B","orderNos":[...]}`
+   → 生成 `COV…` 改绑单、HELD 的 B 指令清单 `newInstructionNos` 与待撤回 `oldInstructionNos`。
+3. **调度员确认撤回**
+   逐条 `POST /api/instructions/{oldCmd}/withdraw`，或整单
+   `POST /api/changeovers/{covNo}/withdraw-all`（SCHEDULER/ADMIN；工艺员调用 403）。
+   设备模拟端按脚本返回 `WITHDRAW_SUCCESS`（200）或 `RESULT_UNKNOWN`（202）。
+   全部旧指令撤回成功后，旧绑定 `SUPERSEDED`、B 绑定 `ACTIVE`、B 指令 `ISSUED`。
+4. **机台接收确认**
+   `POST /api/instructions/{newCmd}/receive {}` → `RECEIVED_NOT_STARTED`，重传 `duplicate:true`；
+   随后 `/start`（清洗开工即锁对）、`/complete`（清洗完才能开漂洗；漂洗完该对 DONE，全部对 DONE 自动生成 `DLV…` 交付记录并把订单/批次置 COMPLETED）。
+5. **未知撤回的人工核实**
+   `GET /api/manual-checks?status=OPEN` →
+   `POST /api/manual-checks/{mhc}/resolve {"outcome":"OLD_WITHDRAWN|OLD_STILL_ACTIVE|OLD_STARTED"}`。
+6. **设备模拟端四种状态注入**
+   `POST /api/sim/instructions/{cmd}/script {"withdrawScript":"NORMAL|UNKNOWN_ON_WITHDRAW|DROP_ON_WITHDRAW"}`；
+   不注入时，未开工指令撤回返回“撤回成功”，`/receive` 返回“已接收未开工”，`/start` 后为“已开工”。
+
+并发评审：`POST /api/recipe-changes` 建单 → `GET /api/recipe-scopes/SCOPE-CLEAN-5/head`
+取 `headVersion` → 两位工艺员并行 `POST /api/recipe-changes/{no}/approve`
+体带 `{"publishHead":true,"baseHeadVersion":v,"comboCode":"C…"}`。
+范围指针用 `head_version` 乐观 CAS，恰好一个 200、另一个 `409 CHANGE_PUBLISH_CONFLICT`（事务回滚，组合也不落库）；失败单仍 `SUBMITTED`，可不带发布重新批准为可选组合。
+暂停：`POST /api/process-combos/{code}/suspend` → 新绑 `409 COMBO_SUSPENDED`、已接收指令开工 `409 COMBO_SUSPENDED`。
+客户撤回授权：`POST /api/combo-authorizations/{authNo}/withdraw` → 新选 `409 COMBO_NOT_AUTHORIZED`、已接收 B 指令开工 `409 COMBO_AUTHORIZATION_WITHDRAWN`。
+
+### 6.3 题目情节与实测数字（均有种子或脚本场景）
+
+内置固定种子（首次启动写入，只读核对不会被验证脚本改写）：
+
+- `MO-RC-L / LOT-RC-L`：已投产、两对（两道清洗）都没开，默认 4 条 A 指令均已机台接收。
+  `GET /api/pair-comparison?lotNo=LOT-RC-L&combo=B`：
+  **继续 A = 2×30 = 60 分钟、指令变更 0；成对放行选 B = 2×33 = 66 分钟（+6）、指令变更 4（撤 4 / 发 4）、该范围生效订单可按批量动作计 1**。
+- `MO-RC-K1`：PAIR 策略但第一对清洗 A 已完成 → 漂洗指令固定 A/20 分钟且不可改；第二对未开工仍可换 B，最终交付 `A+B = 63 分钟`。
+- `MO-RC-K2`：`WHOLE_RECIPE_AT_RELEASE` 且首步 A 完成 → 任何改绑都被 `BINDING_POLICY_LOCKED/PAIR_LOCKED` 拒绝，按 A 交付 `A+A=60`。
+- `MO-RC-S`：投产整条绑定、未开工，发布 B 后仍保持 A（稳定计划，延后覆盖）。
+- `MO-RC-P`：第二个 PAIR 未开工订单，供工艺员影响列表核对“受影响订单”。
+
+`e2e-verify-feature5.py` 每次另建带时间戳的独占场景，额外实测并断言：批量生效订单数、
+整单撤回、接收幂等、命令三元组（指令号 + 64 位组合指纹 + `HIS…` 履历号）、
+网络中断未知单经 `OLD_WITHDRAWN` 核实后恢复并交付 `B=33`、第二个未知单保留 OPEN、
+两工艺员 Barrier 并发批准恰一成一 409、胜方新配方暂停后的开工/新绑拒绝、
+客户撤回 B 授权后的开工/新绑拒绝，以及最终交付记录 `B+B=66 / A+B=63 / A+A=60 / B=33`。
+
+主要新增接口：
+
+| 域 | 方法与路径 | 角色 |
+| --- | --- | --- |
+| 组合 | `GET /api/process-combos`、`/api/process-combos/{codeOrNo}` | 登录 |
+| | `POST /api/process-combos/{codeOrNo}/suspend`、`/resume` | ENGINEER/ADMIN |
+| 客户授权 | `GET /api/combo-authorizations`、`POST /api/process-combos/{c}/authorizations`、`POST /api/combo-authorizations/{authNo}/withdraw` | 登录 / ENGINEER,SCHEDULER |
+| 变更评审 | `POST /api/recipe-changes`、`GET ...`、`POST /api/recipe-changes/{no}/approve|reject` | ENGINEER/ADMIN |
+| | `GET /api/recipe-changes/impact?combo=B`、`POST /api/recipe-changes/apply` | 登录 / ENGINEER,SCHEDULER |
+| | `GET /api/recipe-scopes/{scope}/head` | 登录 |
+| 成对绑定 | `GET /api/pairs`、`/api/pairs/{pairNo}`、`POST /api/pairs/{pairNo}/select-combo` | 登录 / ENGINEER,SCHEDULER |
+| | `GET /api/pair-comparison`、`GET /api/orders/{orderNo}/recipe-overview` | 登录 |
+| 撤回/改绑 | `GET /api/changeovers`、`/api/changeovers/{no}`、`POST /api/instructions/{cmd}/withdraw`、`POST /api/changeovers/{no}/withdraw-all` | SCHEDULER/ADMIN |
+| 设备确认 | `GET /api/instructions`、`/api/instructions/{no}`、`POST /api/instructions/{no}/receive|start|complete` | EQUIPMENT/ADMIN |
+| 模拟端 | `POST /api/sim/instructions/{no}/script` | EQUIPMENT/ADMIN |
+| 人工核实 | `GET /api/manual-checks`、`POST /api/manual-checks/{no}/resolve` | ENGINEER/SCHEDULER/ADMIN |
+| 交付/造数 | `GET /api/deliveries`、`POST /api/recipe-scenarios/clean-pairs` | 登录 / SCHEDULER,ADMIN |
+
+---
+
+## 7. 主要接口速览
 
 | 域 | 方法与路径 | 角色 |
 | --- | --- | --- |
@@ -241,26 +344,50 @@ A 仍在 09:00 单独开，B′ 排在 09:20 第二炉。端到端脚本含该�
 
 ---
 
-## 7. 本地验证方式与真实验证结论
+## 8. 本地验证方式与真实验证结论
 
-### 一键端到端脚本（64 个断言）
+### 8.1 一键验证（基线 64 断言 + Feature-5 的 73 断言）
 
 先按“方式 B”启动服务，然后：
 
 ```bash
-python3 e2e-verify.py                 # 默认 http://127.0.0.1:8080
-# FAB_BASE=http://其它主机:8080 python3 e2e-verify.py
+./verify.sh
+# 或分别执行：
+python3 e2e-verify.py                  # 基线：派工/争抢/回执/质量/维护/跨日（64 断言）
+python3 e2e-verify-feature5.py         # 本题：配方变更/成对绑定/撤回/设备确认（73 断言）
+# FAB_BASE=http://其它主机:8080 python3 e2e-verify-feature5.py
 ```
 
-脚本仅用 Python 标准库，可重复执行（每次用时间戳后缀创建独占的新炉管 / 批次）。
-它用双线程 Barrier 制造真并发，并核对 HTTP 状态、错误码、数据库状态与各查询接口。
+两个脚本仅用 Python 标准库，均可重复执行（基线用时间戳后缀建独占炉管/批次；
+Feature-5 用时间戳组合码与独占订单，并在开头自愈确保 B 的全球客户授权有效）。
+
+### 8.2 基线端到端脚本（64 个断言）
 
 最近一次实际执行（对 `target/fab-dispatch-1.0.0.jar`，JDK 25.0.1，PostgreSQL 18.1）：
 
 ```
 断言通过 64，失败 0
-ALL E2E CHECKS PASSED        # 进程退出码 0
+ALL E2E CHECKS PASSED                  # e2e-verify.py，进程退出码 0
+断言通过 73，失败 0
+ALL FEATURE-5 CHECKS PASSED            # e2e-verify-feature5.py，进程退出码 0
 ```
+
+上述结论在两种库上分别实跑确认：
+
+- 开发库 `jdbc:postgresql://127.0.0.1:5432/dispatch98`（含历史数据）：两套脚本均全绿，Feature-5 脚本连续重复运行通过（验证 B 授权撤回 / 重授的可重复性）；
+- 全新空库 `dispatch98fresh` + 独立 8081 端口：由 `schema.sql` + `schema-recipe5.sql` 全新建表、两个 Seeder 按 `@Order` 顺序写入后，Feature-5 73 断言与基线 64 断言同样全部通过（等价核对 Docker Compose 的首次初始化路径；本容器无 docker 守护进程，故未实际 `docker compose build`，Dockerfile/Compose 为标准多阶段构建且数据源环境变量已对齐）。
+
+Feature-5 实际观察到的关键证据（单号每次变化）：
+
+- `样例 MO-RC-L：继续 A=60 分钟/0 指令变更；成对选 B=66 分钟(+6)/4 条指令变更`
+- `批量适用 => effectiveOrders=1、changeoverCount=2；整单撤回 WITHDRAW_SUCCESS 后 B 指令 ISSUED，机台 receive 后 newEquipmentConfirmed=true`
+- `命令携带 CMD… + 64 位 SHA-256 组合指纹 + HIS… 工序履历；接收重传 duplicate=true`
+- `首步 A 已完成批次：漂洗指令固定 A/20 分钟，选 B 被 PAIR_LOCKED_AFTER_FIRST_STEP 拒绝；交付 A+B=63`
+- `WHOLE_RECIPE_AT_RELEASE 订单任何成对改绑 BINDING_POLICY_LOCKED，交付 A+A=60`
+- `网络中断撤回 => 202 RESULT_UNKNOWN/NETWORK_DROP，替代 B 指令保持 HELD，startable=null，生成 MHC… 与 RECIPE_WITHDRAW_UNKNOWN 待办；OLD_WITHDRAWN 核实后才签发 B 并交付 B=33`
+- `两工艺员 Barrier 并发批准：状态码恰为 [200,409]，败者 CHANGE_PUBLISH_CONFLICT，headVersion 恰 +1，败单仍 SUBMITTED 并可重新批准`
+- `新组合暂停 => COMBO_SUSPENDED（新绑与已接收指令开工均拒）；客户撤回 B 授权 => COMBO_NOT_AUTHORIZED / COMBO_AUTHORIZATION_WITHDRAWN`
+- `最终交付记录：B+B=66、A+B=63、A+A=60、B=33 分钟；未决未知单保留 OPEN 且无并行替代指令`
 
 实际观察到的关键证据（单号每次运行变化）：
 
@@ -301,33 +428,40 @@ ALL E2E CHECKS PASSED        # 进程退出码 0
 4. 加工中可换 `quality/quality123` 对批次 **暂停 → REWORK 处置**，再回设备端完工；
 5. 调度页可试 **改排 / 取消**；质量页可冻结；调度 / 管理员可建维护窗后再试开工旧指令；
 6. “占用/履历/进度/待办”页签核对 `occupiedNow`、`lot_history.historyNo`、订单进度与异常待办。
+7. Feature-5：用 `engineer/engineer123` 登录 → “🧪 配方变更/设备确认(5)”页签，
+   载入 `MO-RC-L` 看 A/B 对比与受影响订单；对某对点“选择 B” → 换 `scheduler`
+   点“整单确认撤回” → 换 `operator` 对新指令“机台接收 → 开工 → 完工”；
+   可在接收后先点“脚本:断网/撤回未知”再撤回，体验未知冻结与人工核实；
+   也可用 Swagger 的 “10/11” 分组按 §6.2 的 curl 顺序逐步调用。
 
 ---
 
-## 8. 目录结构
+## 9. 目录结构
 
 ```
 .
 ├── pom.xml
 ├── Dockerfile / docker-compose.yml / settings-docker.xml
-├── e2e-verify.py                 # 64 断言端到端验证（零三方依赖）
+├── verify.sh                     # 顺序跑基线 + Feature-5 两套 e2e
+├── e2e-verify.py                 # 基线 64 断言（零三方依赖）
+├── e2e-verify-feature5.py        # Feature-5 73 断言（零三方依赖，可重复）
 └── src/main/
     ├── resources/
-    │   ├── application.yml
-    │   ├── schema.sql            # 全部表/序列/部分唯一索引（幂等）
-    │   └── static/index.html     # 零构建设备模拟控制台
+    │   ├── application.yml       # 依次加载 schema.sql 与 schema-recipe5.sql
+    │   ├── schema.sql            # 基线全部表/序列/部分唯一索引（幂等）
+    │   ├── schema-recipe5.sql    # Feature-5 增量表与两个部分唯一索引（幂等）
+    │   └── static/index.html     # 零构建设备模拟/调度/质量/配方变更控制台
     └── java/com/example/fabdispatch/
         ├── FabDispatchApplication.java
-        ├── common/               # 异常、全局处理、Actor、鉴权注解、Ids、Times
-        ├── auth/                 # 登录/Token/拦截器
-        ├── data/                 # DAO、行锁、炉次视图、Views
-        ├── domain/               # Lot/Furnace/Recipe/RouteStep
-        ├── masterdata/           # 订单/路线/批次/炉管/配方/设备接口
-        ├── seed/DataSeeder.java  # 虚构数据
-        ├── scheduling/           # 合炉规划器、试排/确认/改排/取消
-        ├── execution/            # 领取/开工/完工回执与路由推进
-        ├── quality/              # 冻结/暂停/处置
-        ├── maintenance/          # 维护窗
-        ├── todo/                 # 异常待办
-        └── query/                # 履历/订单进度/占用/看板
+        ├── common/  auth/  config/  data/  domain/
+        ├── masterdata/  seed/DataSeeder.java
+        ├── scheduling/  execution/  quality/  maintenance/
+        ├── todo/  query/
+        └── recipechange/          # Feature-5 独立限界上下文
+            ├── RecipeChangeService.java       # 组合/变更评审/乐观发布/暂停/授权/影响分析
+            ├── RecipeChangeController.java    # Swagger 分组“10-配方变更评审与适用范围”
+            ├── PairFlowService.java           # 成对绑定/撤回/接收开工完工/未知核实/交付
+            ├── PairFlowController.java        # Swagger 分组“11-成对绑定/指令撤回与设备确认”
+            ├── RecipeScenarioService.java     # 清洗-漂洗场景工厂（e2e 造数/种子复用）
+            └── RecipeDataSeeder.java          # engineer 账号、A/B 组合、MO-RC-* 样例
 ```

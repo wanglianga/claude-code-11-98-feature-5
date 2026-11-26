@@ -17,3 +17,6 @@ for i in $(seq 1 30); do
 done
 
 python3 e2e-verify.py "$@"
+echo
+echo "================ Feature-5 配方变更/成对绑定/设备确认 ================"
+FAB_BASE="$FAB_BASE" python3 e2e-verify-feature5.py

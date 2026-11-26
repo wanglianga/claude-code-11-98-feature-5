@@ -14,6 +14,7 @@ import java.time.OffsetDateTime;
  * 首次启动写入虚构演示数据（幂等：已有 admin 账号则跳过）。
  */
 @Component
+@org.springframework.core.annotation.Order(10)
 public class DataSeeder implements CommandLineRunner {
 
     private static final Logger log = LoggerFactory.getLogger(DataSeeder.class);
